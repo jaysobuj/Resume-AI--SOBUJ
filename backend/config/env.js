@@ -16,7 +16,7 @@ const REQUIRED = ['JWT_SECRET'];
 const OPTIONAL_WITH_DEFAULTS = {
   PORT: '5000',
   JWT_EXPIRES_IN: '30d',
-  GEMINI_MODEL: 'gemini-2.5-flash',
+  GEMINI_MODEL: 'gemini-3.5-flash',
   CLIENT_ORIGIN: 'http://localhost:3000',
 };
 

@@ -70,7 +70,8 @@ export default function Register() {
       await register(form.name, form.email, form.password);
       navigate('/dashboard');
     } catch (err) {
-      setError(err.response?.data?.error || 'Registration failed. Please try again.');
+      setError(err.response?.data?.error ||
+        'Could not reach the registration server. Check that the backend is running and try again.');
     } finally {
       setLoading(false);
     }

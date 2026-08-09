@@ -1,12 +1,12 @@
 // aiService.js — fixed edition
 // Uses native fetch (Node 18+) instead of node-fetch
-// Model updated to gemini-2.5-flash
+// Uses the current Gemini Flash model configured by the environment.
 
-const { buildGroundTruth, checkTextAgainstTruth } = require('./truthCheck');
+const { buildGroundTruth, checkTextAgainstTruth, checkBulletRewrite } = require('./truthCheck');
 const { scoreResumeAgainstJob } = require('./atsScoring');
 
 const GEMINI_KEY   = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
 
 function safeParseNames(field) {
   try {
@@ -29,11 +29,26 @@ function localImproveSummary(resume, jobDescription) {
 }
 
 function localRewriteBullet(bulletText) {
-  const t = bulletText.trim();
+  const t = sanitizeBulletRewrite(bulletText);
   const hasVerb = /^(Achieved|Built|Created|Designed|Developed|Delivered|Managed|Led|Implemented|Improved|Increased|Reduced|Launched|Organized|Analyzed|Automated|Streamlined|Optimized|Resolved|Collaborated|Mentored|Executed|Maintained|Engineered|Deployed|Tested|Documented|Researched|Planned)/i.test(t);
   let r = hasVerb ? t : `Contributed to ${t.charAt(0).toLowerCase()}${t.slice(1)}`;
-  if (!/\d/.test(r)) r += ' (tip: add a specific number or % to show measurable impact)';
   return r;
+}
+
+function sanitizeBulletRewrite(output) {
+  let text = String(output || '')
+    .replace(/```(?:text|markdown)?/gi, '')
+    .replace(/\*\*/g, '')
+    .trim();
+
+  text = text.replace(/^(?:rewritten (?:target )?bullet|ai rewrite|rewrite)\s*:\s*/i, '');
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const bulletLines = lines.filter(line => /^(?:[•*-]|\d+[.)])\s+/.test(line));
+  const chosen = bulletLines.length ? bulletLines[0] : lines[0] || '';
+  return chosen
+    .replace(/^(?:[•*-]|\d+[.)])\s+/, '')
+    .split(/\s+[•]\s+|\s+(?=\d+[.)]\s+)/, 1)[0]
+    .trim();
 }
 
 function localTailorResume(resume, jobDescription) {
@@ -78,19 +93,20 @@ async function improveSummary(resume, jobDescription) {
   return { text: check.cleanedText, source: 'local_rules', truthFlags: check.flags };
 }
 
-async function rewriteBullet(bulletText, resume) {
-  const groundTruth = buildGroundTruth(resume);
+async function rewriteBullet(bulletText) {
+  const targetBullet = sanitizeBulletRewrite(bulletText);
   if (GEMINI_KEY) {
     try {
-      const prompt = `Rewrite this resume bullet point to start with a strong action verb and be more impactful. Do NOT invent numbers, tools, or achievements not already stated. Only rephrase existing content.\n\nOriginal:\n${bulletText}\n\nRewritten (1 sentence, plain text only):`;
-      const text = await callGemini(prompt);
-      const check = checkTextAgainstTruth(text, groundTruth, bulletText);
-      return { text: check.cleanedText, source: 'gemini', truthFlags: check.flags };
+      const prompt = `You are an expert resume bullet editor. Rewrite ONLY the single TARGET BULLET below.\n\nRules:\n1. Return exactly ONE bullet point in plain text.\n2. Do not include explanations, headings, lists, or any other resume content.\n3. Preserve the factual meaning.\n4. Do not invent numbers, percentages, awards, skills, technologies, duties, or achievements.\n5. If the target contains no metric, do not add one.\n6. Improve clarity, concision, ATS readability, and action-oriented wording.\n7. Prefer a strong action verb and approximately 15-35 words where practical.\n\nTARGET BULLET:\n${targetBullet}\n\nReturn ONLY the rewritten TARGET BULLET.`;
+      const text = sanitizeBulletRewrite(await callGemini(prompt, 150));
+      if (!text) throw new Error('Gemini returned no valid bullet');
+      const check = checkBulletRewrite(text, targetBullet);
+      return { success: true, rewrittenBullet: text, source: 'gemini', truthFlags: check.flags };
     } catch(e) { console.warn('Gemini failed:', e.message); }
   }
-  const local = localRewriteBullet(bulletText);
-  const check = checkTextAgainstTruth(local, groundTruth, bulletText);
-  return { text: check.cleanedText, source: 'local_rules', truthFlags: check.flags };
+  const local = localRewriteBullet(targetBullet);
+  const check = checkBulletRewrite(local, targetBullet);
+  return { success: true, rewrittenBullet: local, source: 'local_rules', truthFlags: check.flags };
 }
 
 async function tailorResume(resume, jobDescription) {
@@ -98,7 +114,10 @@ async function tailorResume(resume, jobDescription) {
   if (GEMINI_KEY) {
     try {
       const prompt = `You are a truth-constrained resume tailoring assistant. Respond ONLY in this exact JSON format with no other text:\n{"tailoredSummary": "...", "keywordsToAdd": ["..."], "reasoning": "..."}\n\nResume summary: ${resume.summary || ''}\nResume skills: ${safeParseNames(resume.skills).join(', ')}\nJob description: ${jobDescription}`;
-      const text = await callGemini(prompt, 600);
+      // Gemini 3.x uses part of the output budget for reasoning. A 600-token
+      // cap can truncate the JSON mid-string, so leave enough room for both
+      // reasoning and the complete structured response.
+      const text = await callGemini(prompt, 1600);
       const parsed = JSON.parse(text.replace(/```json|```/g, '').trim());
       const check = checkTextAgainstTruth(parsed.tailoredSummary || '', groundTruth, resume.summary || '');
       return { tailoredSummary: check.cleanedText, keywordsToAdd: parsed.keywordsToAdd || [], reasoning: parsed.reasoning || '', source: 'gemini', truthFlags: check.flags };
@@ -109,4 +128,4 @@ async function tailorResume(resume, jobDescription) {
   return { ...local, tailoredSummary: check.cleanedText, source: 'local_rules', truthFlags: check.flags };
 }
 
-module.exports = { improveSummary, rewriteBullet, tailorResume };
+module.exports = { improveSummary, rewriteBullet, tailorResume, sanitizeBulletRewrite, localRewriteBullet };

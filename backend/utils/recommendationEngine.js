@@ -1,151 +1,53 @@
-// ==========================================================
-// recommendationEngine.js
-// Ranks seed job listings against a resume and answers two things:
-//   1. Which specific listings are the best matches (recommendations)
-//   2. What kind of roles the user should be searching for (suggestedRoles)
-//
-// The matching itself deliberately reuses scoreResumeAgainstJob() from
-// atsScoring.js unchanged — a job listing's description is just another
-// "job description" to score a resume against, so there is no separate
-// matching algorithm to invent or maintain here.
-//
-// Two-tier pattern (same shape as aiService.js / resumeParser.js): a
-// template-based reason is always available; if GEMINI_API_KEY is set,
-// one BATCHED Gemini call asks for a short personalised reason per top
-// match (a single request for all of them, not one per job). Any
-// Gemini failure falls back to the templates. This never costs an AI
-// credit — like ATS scoring, it's offline/instant and does not go
-// through withCredit().
-// ==========================================================
+// Local, deterministic job recommendations. This intentionally uses a small
+// demo catalogue so the feature works without Adzuna credentials or AI quota.
 
-const { listAllJobs } = require('./jobProvider');
-const { scoreResumeAgainstJob } = require('./atsScoring');
-const { buildResumeProfile } = require('./resumeProfile');
+const JOBS = [
+  { id: 'demo-1', title: 'Frontend Developer', company: 'Harbour Digital', location: 'Sydney, NSW', workMode: 'Hybrid', jobType: 'Full-time', salaryMin: 90000, salaryMax: 125000, currency: 'AUD', skills: ['JavaScript', 'React', 'HTML', 'CSS', 'Git'], description: 'Build accessible React applications using JavaScript, HTML, CSS and Git in an agile product team.' },
+  { id: 'demo-2', title: 'Full Stack Developer', company: 'Southern Cross Tech', location: 'Melbourne, VIC', workMode: 'Hybrid', jobType: 'Full-time', salaryMin: 105000, salaryMax: 145000, currency: 'AUD', skills: ['JavaScript', 'React', 'Node.js', 'Express', 'SQL', 'Git'], description: 'Develop React interfaces and Node.js APIs backed by SQL, with testing and continuous delivery.' },
+  { id: 'demo-3', title: 'Backend Developer', company: 'Cloud Gum', location: 'Brisbane, QLD', workMode: 'Remote', jobType: 'Full-time', salaryMin: 100000, salaryMax: 140000, currency: 'AUD', skills: ['Node.js', 'Express', 'Python', 'SQL', 'REST APIs'], description: 'Design reliable REST APIs and services using Node.js, Express, Python and relational databases.' },
+  { id: 'demo-4', title: 'Data Analyst', company: 'Insight Australia', location: 'Sydney, NSW', workMode: 'Hybrid', jobType: 'Full-time', salaryMin: 80000, salaryMax: 110000, currency: 'AUD', skills: ['SQL', 'Excel', 'Python', 'Power BI', 'Data Analysis'], description: 'Turn business data into insights using SQL, Excel, Python and Power BI dashboards.' },
+  { id: 'demo-5', title: 'Business Analyst', company: 'Meridian Consulting', location: 'Canberra, ACT', workMode: 'Hybrid', jobType: 'Contract', salaryMin: 95000, salaryMax: 130000, currency: 'AUD', skills: ['Requirements Gathering', 'Stakeholder Management', 'Agile', 'Jira', 'Data Analysis'], description: 'Work with stakeholders to document requirements, improve processes and deliver agile technology projects.' },
+  { id: 'demo-6', title: 'Project Coordinator', company: 'Pacific Projects', location: 'Melbourne, VIC', workMode: 'On-site', jobType: 'Full-time', salaryMin: 75000, salaryMax: 100000, currency: 'AUD', skills: ['Project Management', 'Communication', 'Microsoft Office', 'Scheduling', 'Stakeholder Management'], description: 'Coordinate schedules, reporting, stakeholders and delivery activities across multiple projects.' },
+  { id: 'demo-7', title: 'Customer Success Specialist', company: 'BrightPath Software', location: 'Australia', workMode: 'Remote', jobType: 'Full-time', salaryMin: 70000, salaryMax: 95000, currency: 'AUD', skills: ['Customer Service', 'Communication', 'CRM', 'Problem Solving', 'Sales'], description: 'Help customers adopt software through strong communication, CRM management and practical problem solving.' },
+  { id: 'demo-8', title: 'Digital Marketing Coordinator', company: 'Koala Creative', location: 'Sydney, NSW', workMode: 'Hybrid', jobType: 'Full-time', salaryMin: 70000, salaryMax: 95000, currency: 'AUD', skills: ['Digital Marketing', 'SEO', 'Social Media', 'Google Analytics', 'Content'], description: 'Plan content and campaigns across SEO, social media and analytics channels.' },
+  { id: 'demo-9', title: 'Operations Supervisor', company: 'Metro Hospitality Group', location: 'Sydney, NSW', workMode: 'On-site', jobType: 'Full-time', salaryMin: 75000, salaryMax: 100000, currency: 'AUD', skills: ['Leadership', 'Operations', 'Customer Service', 'Team Management', 'Scheduling'], description: 'Lead daily operations, customer service, team performance, rostering and continuous improvement.' },
+  { id: 'demo-10', title: 'Restaurant Manager', company: 'Table & Co.', location: 'Sydney, NSW', workMode: 'On-site', jobType: 'Full-time', salaryMin: 75000, salaryMax: 95000, currency: 'AUD', skills: ['Hospitality', 'Leadership', 'Customer Service', 'Team Management', 'Food Safety'], description: 'Manage restaurant operations, guest experience, food safety and a high-performing service team.' },
+];
 
-const GEMINI_KEY   = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = () => process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-
-function norm(s) {
-  return String(s || '').trim().toLowerCase();
+function parse(value) {
+  if (Array.isArray(value)) return value;
+  if (!value) return [];
+  try { return JSON.parse(value); } catch (_) { return [String(value)]; }
 }
 
-// Case-insensitive intersection/difference between the resume's skills
-// and a job's required skills.
-function diffSkills(resumeSkills, requiredSkills) {
-  const have = new Set(resumeSkills.map(norm));
-  const matched = [];
-  const missing = [];
-  requiredSkills.forEach(skill => {
-    (have.has(norm(skill)) ? matched : missing).push(skill);
-  });
-  return { matched, missing };
+function resumeText(resume) {
+  return [resume.summary, resume.skills, resume.experience, resume.education,
+    resume.projects, resume.certifications]
+    .flatMap(parse)
+    .map((value) => typeof value === 'string' ? value : JSON.stringify(value))
+    .join(' ')
+    .toLowerCase();
 }
 
-function templateReason(job, matchedSkills) {
-  if (matchedSkills.length >= 2) {
-    return `Your experience with ${matchedSkills.slice(0, 3).join(', ')} lines up directly with what this ${job.title} role needs.`;
-  }
-  if (matchedSkills.length === 1) {
-    return `Your ${matchedSkills[0]} experience is a solid starting match for this ${job.title} role.`;
-  }
-  return `This ${job.title} role is a broad fit based on your overall resume content.`;
-}
+function recommendJobs(resume, limit = 8) {
+  const text = resumeText(resume);
+  const recommendations = JOBS.map((job) => {
+    const matchedSkills = job.skills.filter((skill) => text.includes(skill.toLowerCase()));
+    const missingSkills = job.skills.filter((skill) => !matchedSkills.includes(skill));
+    const titleTerms = job.title.toLowerCase().split(/\s+/).filter((term) => term.length > 3);
+    const titleMatches = titleTerms.filter((term) => text.includes(term)).length;
+    const matchScore = Math.min(96, Math.round(
+      25 + (matchedSkills.length / job.skills.length) * 60 +
+      (titleMatches / Math.max(titleTerms.length, 1)) * 11
+    ));
+    const reason = matchedSkills.length
+      ? `Your experience with ${matchedSkills.slice(0, 3).join(', ')} aligns with this role.`
+      : 'This is an adjacent role worth exploring based on your broader experience.';
+    return { job, matchScore, matchedSkills, missingSkills: missingSkills.slice(0, 3), reason };
+  }).sort((a, b) => b.matchScore - a.matchScore).slice(0, limit);
 
-async function callGemini(prompt, maxTokens = 700) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL()}:generateContent`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: { temperature: 0.3, maxOutputTokens: maxTokens, responseMimeType: 'application/json' },
-    }),
-  });
-  if (!res.ok) { const t = await res.text(); throw new Error(`Gemini ${res.status}: ${t}`); }
-  const data = await res.json();
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!text) throw new Error('Gemini returned no text');
-  return text.trim();
-}
-
-// One batched call for all top matches — never N calls for N jobs.
-async function geminiReasons(resume, matches) {
-  const prompt = `You are a career advisor. For each job below, write ONE short, specific sentence (max 25 words) explaining why this candidate's resume is a good match. Do NOT invent skills or experience not listed. Respond ONLY with strict JSON: {"reasons": {"<job id>": "<sentence>", ...}}.
-
-Candidate summary: ${resume.summary || 'N/A'}
-Candidate skills: ${matches.length ? '' : ''}${(resume._profileSkills || []).join(', ')}
-
-Jobs:
-${matches.map(m => `- id: ${m.job.id} | title: ${m.job.title} | matched skills: ${m.matchedSkills.join(', ') || 'none'} | job requires: ${m.job.requiredSkills.join(', ')}`).join('\n')}`;
-
-  const text = await callGemini(prompt);
-  const parsed = JSON.parse(text.replace(/```json|```/g, '').trim());
-  return parsed.reasons || {};
-}
-
-// Groups the top matches' titles into a short, de-duplicated list of
-// role types the user should be searching for.
-function deriveSuggestedRoles(matches) {
-  const seen = new Set();
-  const roles = [];
-  matches.forEach(m => {
-    // Strip a leading seniority word so "Senior Backend Developer" and
-    // "Backend Developer" surface as one suggested role, not two.
-    const generic = m.job.title.replace(/^(junior|senior|lead|principal)\s+/i, '').trim();
-    const key = norm(generic);
-    if (!seen.has(key)) { seen.add(key); roles.push(generic); }
-  });
-  return roles.slice(0, 6);
-}
-
-async function recommendJobs(resume, { limit = 8 } = {}) {
-  const profile = buildResumeProfile(resume);
-  const jobs = listAllJobs();
-
-  const scored = jobs.map(job => {
-    const combinedDescription = `${job.description} ${job.requiredSkills.join(' ')}`;
-    const ats = scoreResumeAgainstJob(resume, combinedDescription);
-    const { matched, missing } = diffSkills(profile.skills, job.requiredSkills);
-    return {
-      job,
-      matchScore: ats.overallScore,
-      matchedSkills: matched,
-      missingSkills: missing,
-    };
-  });
-
-  scored.sort((a, b) => b.matchScore - a.matchScore);
-  const top = scored.slice(0, limit);
-
-  // Template reasons are always computed first so there's a safe
-  // fallback no matter what happens with Gemini.
-  top.forEach(m => { m.reason = templateReason(m.job, m.matchedSkills); });
-
-  let source = 'local_rules';
-  if (GEMINI_KEY) {
-    try {
-      const reasons = await geminiReasons({ ...resume, _profileSkills: profile.skills }, top);
-      top.forEach(m => { if (reasons[m.job.id]) m.reason = reasons[m.job.id]; });
-      source = 'gemini';
-    } catch (e) {
-      console.warn('Gemini job-recommendation reasons failed, using templates:', e.message);
-    }
-  }
-
-  const recommendations = top.map(m => ({
-    job: m.job,
-    matchScore: m.matchScore,
-    matchedSkills: m.matchedSkills,
-    missingSkills: m.missingSkills,
-    reason: m.reason,
-  }));
-
-  return {
-    recommendations,
-    suggestedRoles: deriveSuggestedRoles(top),
-    profile,
-    source,
-  };
+  const suggestedRoles = [...new Set(recommendations.slice(0, 5).map((item) => item.job.title))];
+  return { recommendations, suggestedRoles, source: 'local_rules' };
 }
 
 module.exports = { recommendJobs };

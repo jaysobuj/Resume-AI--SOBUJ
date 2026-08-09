@@ -37,13 +37,46 @@ const atsRoutes         = require('./routes/ats');
 const aiRoutes          = require('./routes/ai');
 const applicationRoutes = require('./routes/applications');
 const exportRoutes      = require('./routes/export');
-const jobRoutes          = require('./routes/jobs');
+const jobRoutes         = require('./routes/jobs');
 
 const app  = express();
 const PORT = Number(process.env.PORT);
 
 // ---------- Core middleware ----------
-app.use(cors({ origin: process.env.CLIENT_ORIGIN }));
+const configuredOrigins = process.env.CLIENT_ORIGIN
+  .split(',')
+  .map((origin) => origin.trim().replace(/\/$/, ''))
+  .filter(Boolean);
+
+function isAllowedOrigin(origin) {
+  // Requests without an Origin header (curl, mobile clients, same-origin
+  // production requests) are not browser cross-origin requests.
+  if (!origin) return true;
+
+  const normalizedOrigin = origin.replace(/\/$/, '');
+  if (configuredOrigins.includes(normalizedOrigin)) return true;
+
+  // React automatically moves from :3000 to :3001 when :3000 is occupied.
+  // Permit any localhost/loopback port in development, but never broaden the
+  // production allow-list to arbitrary websites.
+  if (process.env.NODE_ENV !== 'production') {
+    try {
+      const { protocol, hostname } = new URL(normalizedOrigin);
+      return (protocol === 'http:' || protocol === 'https:')
+        && (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+app.use(cors({
+  origin(origin, callback) {
+    callback(null, isAllowedOrigin(origin));
+  },
+}));
 app.use(express.json({ limit: '4mb' }));
 
 app.use((req, res, next) => {
