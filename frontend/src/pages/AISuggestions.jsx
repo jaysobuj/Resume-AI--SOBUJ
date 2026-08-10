@@ -14,6 +14,7 @@ export default function AISuggestions() {
   const [loadingSummary, setLoadingSummary] = useState(false);
   const [loadingBullet, setLoadingBullet]   = useState(false);
   const [error, setError]                 = useState('');
+  const [bulletError, setBulletError]     = useState('');
   const [quota, setQuota]                 = useState(null);
 
   useEffect(() => {
@@ -43,14 +44,17 @@ export default function AISuggestions() {
 
   // Rewrite a bullet point using AI
   const rewriteBullet = async () => {
-    if (!bulletText.trim()) return;
-    setError(''); setLoadingBullet(true); setBulletResult(null);
+    if (!bulletText.trim()) {
+      setBulletError('Enter a bullet point to rewrite.');
+      return;
+    }
+    setBulletError(''); setLoadingBullet(true); setBulletResult(null);
     try {
-      const res = await api.post('/ai/rewrite-bullet', { resumeId, bulletText });
+      const res = await api.post('/ai/rewrite-bullet', { bullet: bulletText.trim() });
       setBulletResult(res.data);
       refreshQuota();
     } catch (err) {
-      setError(err.response?.data?.error || 'Failed to rewrite bullet point.');
+      setBulletError(err.response?.data?.error || 'Unable to rewrite this bullet right now. Your original text has not been changed.');
     } finally {
       setLoadingBullet(false);
     }
@@ -159,30 +163,33 @@ export default function AISuggestions() {
           <textarea
             className="form-textarea"
             value={bulletText}
-            onChange={e => setBulletText(e.target.value)}
+            onChange={e => { setBulletText(e.target.value); setBulletError(''); }}
             placeholder="e.g. Responsible for handling customer complaints and resolving issues"
             style={{ minHeight: 90 }}
           />
           <button
             className="btn btn-pink"
             onClick={rewriteBullet}
-            disabled={loadingBullet || !resumeId}
+            disabled={loadingBullet}
             style={{ marginTop: 10 }}
           >
             {loadingBullet ? '⏳ Rewriting...' : '✍️ Rewrite Bullet Point'}
           </button>
 
+          {bulletError && <Alert type="error" style={{ marginTop: 10 }}>{bulletError}</Alert>}
+
           {loadingBullet && <Spinner label="Rewriting..." />}
 
           {bulletResult && (
             <div style={{ marginTop: 16 }} className="animate-in">
+              <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>AI Rewrite</div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                 <span className={`badge ${bulletResult.source === 'gemini' ? 'badge-purple' : 'badge-gray'}`}>
                   {bulletResult.source === 'gemini' ? '🤖 Gemini AI' : '📏 Local Rules'}
                 </span>
                 <button
                   className="btn btn-secondary btn-sm"
-                  onClick={() => copyToClipboard(bulletResult.text)}
+                  onClick={() => copyToClipboard(bulletResult.rewrittenBullet)}
                 >
                   📋 Copy
                 </button>
@@ -191,7 +198,14 @@ export default function AISuggestions() {
                 background: '#f8fafc', border: '1.5px solid #e2e8f0',
                 borderRadius: 10, padding: 14, fontSize: 14, lineHeight: 1.6,
               }}>
-                {bulletResult.text}
+                {bulletResult.rewrittenBullet}
+              </div>
+              <div style={{ color: '#64748b', fontSize: 12, marginTop: 6 }}>
+                {bulletResult.rewrittenBullet.trim().split(/\s+/).filter(Boolean).length} words · {bulletResult.rewrittenBullet.length} characters
+              </div>
+              <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                <button className="btn btn-secondary btn-sm" onClick={() => setBulletText(bulletResult.rewrittenBullet)}>Use This</button>
+                <button className="btn btn-secondary btn-sm" onClick={rewriteBullet} disabled={loadingBullet}>Rewrite Again</button>
               </div>
               {bulletResult.truthFlags?.length > 0 && (
                 <Alert type="warning" style={{ marginTop: 10 }}>
@@ -202,6 +216,9 @@ export default function AISuggestions() {
                     </ul>
                   </div>
                 </Alert>
+              )}
+              {bulletResult.truthFlags?.length === 0 && (
+                <Alert type="success" style={{ marginTop: 10 }}>✓ No unsupported metrics detected.</Alert>
               )}
             </div>
           )}

@@ -98,7 +98,9 @@ async function rewriteBullet(bulletText) {
   if (GEMINI_KEY) {
     try {
       const prompt = `You are an expert resume bullet editor. Rewrite ONLY the single TARGET BULLET below.\n\nRules:\n1. Return exactly ONE bullet point in plain text.\n2. Do not include explanations, headings, lists, or any other resume content.\n3. Preserve the factual meaning.\n4. Do not invent numbers, percentages, awards, skills, technologies, duties, or achievements.\n5. If the target contains no metric, do not add one.\n6. Improve clarity, concision, ATS readability, and action-oriented wording.\n7. Prefer a strong action verb and approximately 15-35 words where practical.\n\nTARGET BULLET:\n${targetBullet}\n\nReturn ONLY the rewritten TARGET BULLET.`;
-      const text = sanitizeBulletRewrite(await callGemini(prompt, 150));
+      // Gemini 3.x spends part of this budget on reasoning. Keep enough room
+      // for that work plus the complete rewritten bullet.
+      const text = sanitizeBulletRewrite(await callGemini(prompt, 800));
       if (!text) throw new Error('Gemini returned no valid bullet');
       const check = checkBulletRewrite(text, targetBullet);
       return { success: true, rewrittenBullet: text, source: 'gemini', truthFlags: check.flags };
